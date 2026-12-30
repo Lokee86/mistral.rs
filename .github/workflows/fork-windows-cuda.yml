@@ -1,0 +1,153 @@
+name: Windows CUDA SM86 artifact
+on:
+  workflow_dispatch:
+    inputs:
+      patch_sha:
+        description: Exact reviewed source commit in this fork
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  windows-cuda:
+    if: ${{ github.repository == 'Lokee86/mistral.rs' }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      PATCH_SHA: ${{ inputs.patch_sha }}
+      CUDA_VERSION: '12.8.1'
+      CUDA_COMPUTE_CAP: '86'
+      CUDAFORGE_THREADS: '2'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C target-cpu=generic'
+    steps:
+      - name: Validate source SHA
+        shell: pwsh
+        run: |
+          if ($env:PATCH_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Expected a full lowercase commit SHA' }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.patch_sha }}
+          persist-credentials: false
+      - name: Prepare verified CUDA toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:PATCH_SHA) { throw 'Wrong checkout' }
+          $drive = [IO.Path]::GetPathRoot($env:RUNNER_TEMP)
+          $cuda = Join-Path $drive 'mr-cuda128'
+          $scratch = Join-Path $env:RUNNER_TEMP 'mr-cuda-components'
+          $licenseDir = Join-Path $cuda 'component-licenses'
+          New-Item -ItemType Directory -Path $cuda,$scratch,$licenseDir -Force | Out-Null
+          $release = Invoke-RestMethod "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_$($env:CUDA_VERSION).json"
+          $components = @('cuda_cccl','cuda_nvcc','cuda_cudart','cuda_nvrtc','libcublas','libcurand','cuda_cuobjdump','libnvjitlink')
+          foreach ($component in $components) {
+            $info = $release.$component.'windows-x86_64'
+            if (!$info.relative_path -or !$info.sha256 -or $info.relative_path -notmatch '^[a-zA-Z0-9._/-]+$') { throw "No verified Windows archive: $component" }
+            $zip = Join-Path $scratch "$component.zip"
+            $expanded = Join-Path $scratch $component
+            Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/redist/$($info.relative_path)" -OutFile $zip
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $info.sha256) { throw "SHA256 mismatch: $component" }
+            Expand-Archive -LiteralPath $zip -DestinationPath $expanded
+            $roots = @(Get-ChildItem -LiteralPath $expanded -Directory)
+            if ($roots.Count -ne 1) { throw "Unexpected archive layout: $component" }
+            foreach ($dir in @('bin','include','lib','nvvm','extras')) {
+              $src = Join-Path $roots[0].FullName $dir
+              if (Test-Path -LiteralPath $src -PathType Container) { Copy-Item -LiteralPath $src -Destination $cuda -Recurse -Force }
+            }
+            foreach ($l in Get-ChildItem -LiteralPath $roots[0].FullName -File | Where-Object { $_.Name -match '^(LICENSE|EULA|NOTICE)' }) {
+              Copy-Item -LiteralPath $l.FullName -Destination (Join-Path $licenseDir "$component-$($l.Name)")
+            }
+            $resolved = (Resolve-Path -LiteralPath $expanded).Path
+            $prefix = (Resolve-Path -LiteralPath $scratch).Path.TrimEnd('\') + '\'
+            if (!$resolved.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Scratch path escaped' }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+            Remove-Item -LiteralPath $zip -Force
+          }
+          $lib = if (Test-Path (Join-Path $cuda 'lib\x64')) { Join-Path $cuda 'lib\x64' } else { Join-Path $cuda 'lib' }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "CUDA_HOME=$cuda" >> $env:GITHUB_ENV
+          "CUDA_TOOLKIT_PATH=$cuda" >> $env:GITHUB_ENV
+          "MR_CUDA_LIB=$lib" >> $env:GITHUB_ENV
+          "MISTRALRS_CUDA_BUILD_ROOT=$(Join-Path $drive 'mr-cuda-objects')" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $drive 'mr-target')" >> $env:GITHUB_ENV
+          (Join-Path $cuda 'bin') >> $env:GITHUB_PATH
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free
+      - name: Compile exact patch and package runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 x64 tools not found' }
+          $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $envLines = & cmd.exe /d /s /c ('call "' + $dev + '" -arch=x64 -host_arch=x64 && set')
+          if ($LASTEXITCODE -ne 0) { throw 'VsDevCmd failed' }
+          foreach ($line in $envLines) {
+            if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process') }
+          }
+          $env:PATH = (Join-Path $env:CUDA_PATH 'bin') + ';' + $env:PATH
+          $env:LIB = $env:MR_CUDA_LIB + ';' + $env:LIB
+          nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw 'nvcc unavailable' }
+          $probe = Join-Path $env:RUNNER_TEMP 'sm86-probe.cu'
+          '__global__ void probe(){}' | Set-Content -LiteralPath $probe -Encoding ascii
+          nvcc -arch=sm_86 -c $probe -o (Join-Path $env:RUNNER_TEMP 'sm86-probe.obj')
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA/MSVC compile probe failed' }
+          rustc --version
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo fetch failed' }
+          cargo build --release --locked --offline -p mistralrs-cli --features cuda
+          if ($LASTEXITCODE -ne 0) { throw 'Windows CUDA compilation failed' }
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'release\mistralrs.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Expected executable missing' }
+          $package = Join-Path $env:GITHUB_WORKSPACE 'windows-cuda-sm86-package'
+          New-Item -ItemType Directory -Path $package -Force | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $package
+          foreach ($l in Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -File | Where-Object { $_.Name -match '^(LICENSE|NOTICE)' }) { Copy-Item -LiteralPath $l.FullName -Destination $package }
+          Copy-Item -LiteralPath (Join-Path $env:CUDA_PATH 'component-licenses') -Destination $package -Recurse
+          # CUDA user mode redistributable runtime DLLs used by Candle/cudarc.
+          # The NVIDIA driver is never redistributed.
+          $bin = Join-Path $env:CUDA_PATH 'bin'
+          $dlls = @(Get-ChildItem -LiteralPath $bin -File -Filter '*.dll' | Where-Object { $_.Name -match '^(cudart64_|cublas64_|cublasLt64_|curand64_|nvrtc64_|nvrtc-builtins64_|nvJitLink_)' })
+          if (!$dlls.Count) { throw 'No CUDA runtime DLLs found' }
+          foreach ($dll in $dlls) { Copy-Item -LiteralPath $dll.FullName -Destination $package }
+          $pe = & dumpbin.exe /headers $exe
+          if ($LASTEXITCODE -ne 0 -or ($pe -join [Environment]::NewLine) -notmatch '8664 machine') { throw 'Expected x64 PE binary' }
+          $deps = & dumpbin.exe /dependents $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency inspection failed' }
+          $deps | Set-Content -LiteralPath (Join-Path $package 'dependencies.txt')
+          foreach ($file in Get-ChildItem -LiteralPath $package -File | Where-Object { $_.Extension -in '.exe','.dll' }) {
+            $imports = & dumpbin.exe /dependents $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Failed dependency inspection: $($file.Name)" }
+            foreach ($dll in ($imports | ForEach-Object { if ($_ -match '^\s+([a-zA-Z0-9_.-]+\.dll)\s*$') { $Matches[1] } })) {
+              if ($dll -eq 'nvcuda.dll') { continue }
+              if ($dll -match '^(cu(?:dart|blas|rand|fft|solver|sparse)|nvrtc|nvJitLink)' -and !(Test-Path -LiteralPath (Join-Path $package $dll))) { throw "Missing referenced CUDA runtime: $dll" }
+            }
+          }
+          $gpuNote = 'CUDA runtime execution is not verified on CPU-only hosted runner; NVIDIA driver required.'
+          if (Test-Path (Join-Path $env:SystemRoot 'System32\nvcuda.dll')) {
+            $oldPath = $env:PATH
+            try {
+              $env:PATH = "$package;$env:SystemRoot\System32;$env:SystemRoot"
+              & (Join-Path $package 'mistralrs.exe') --version
+              if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI version smoke failed' }
+              & (Join-Path $package 'mistralrs.exe') --help | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI help smoke failed' }
+              $gpuNote = 'Packaged CLI version/help passed; GPU inference remains unverified.'
+            } finally { $env:PATH = $oldPath }
+          }
+          "Source commit: $env:PATCH_SHA; CUDA $env:CUDA_VERSION; SM86; $gpuNote" | Set-Content -LiteralPath (Join-Path $package 'BUILD.txt')
+          Get-ChildItem -LiteralPath $package -File -Recurse | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($package,$_.FullName).Replace('\','/')
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $relative"
+          } | Set-Content -LiteralPath (Join-Path $package 'SHA256SUMS.txt')
+      - name: Upload packaged build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mistralrs-windows-cuda128-sm86-${{ inputs.patch_sha }}
+          path: windows-cuda-sm86-package/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
