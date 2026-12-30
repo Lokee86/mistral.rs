@@ -20,7 +20,7 @@ jobs:
       CUDAFORGE_THREADS: '2'
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
-      RUSTFLAGS: '-C target-cpu=generic'
+      RUSTFLAGS: '-C target-cpu=generic -C target-feature=+crt-static'
     steps:
       - name: Validate source SHA
         shell: pwsh
